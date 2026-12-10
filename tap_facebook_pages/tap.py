@@ -30,7 +30,7 @@ STREAM_TYPES = [
 ]
 PAGE_ID_TYPE = th.StringType()
 
-FACEBOOK_API_VERSION = "v18.0"
+FACEBOOK_API_VERSION = "v21.0"
 ACCOUNTS_URL = "https://graph.facebook.com/{version}/{user_id}/accounts"
 ME_URL = "https://graph.facebook.com/{version}/me".format(version=FACEBOOK_API_VERSION)
 BASE_URL = "https://graph.facebook.com/{page_id}"
@@ -58,7 +58,8 @@ class TapFacebookPages(Tap):
         raw_ids = self.config['page_ids']
         if isinstance(raw_ids, str):
             page_ids = [x.strip() for x in raw_ids.split(",") if x.strip()]
-            self.config['page_ids'] = page_ids
+            # config is a read-only mapping: keep the parsed list in a copy.
+            self._config = {**self.config, 'page_ids': page_ids}
         else:
             page_ids = raw_ids
 
