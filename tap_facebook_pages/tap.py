@@ -128,8 +128,11 @@ class TapFacebookPages(Tap):
         if self.input_catalog:
             if len(page_ids) > 1:
                 self.get_pages_tokens(page_ids, self.config['access_token'])
-            else:
-                self.access_tokens[page_ids[0]] = self.exchange_token(page_ids[0], self.config['access_token'])
+            # /me/accounts leaves out some Pages the sign-in was granted (Pages reached through a
+            # business portfolio): read each missing one's token by its id.
+            for page_id in page_ids:
+                if page_id not in self.access_tokens:
+                    self.access_tokens[page_id] = self.exchange_token(page_id, self.config['access_token'])
         for stream_class in STREAM_TYPES:
             stream = stream_class(tap=self)
             stream.partitions = self.partitions
