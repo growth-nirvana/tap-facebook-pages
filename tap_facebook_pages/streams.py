@@ -1,632 +1,263 @@
-"""Stream class for tap-facebook-pages."""
-import time as t
-import datetime
-import re
-import sys
-import copy
-import json
-from pathlib import Path
-from typing import Any, Dict, Optional, Iterable, cast
+"""The streams: one per Fivetran Facebook Pages table (schemas.TABLES), with its columns.
 
-import pendulum
-from singer_sdk.streams import RESTStream
-import backoff
-import functools
+Every row has page_id, so a loader can replace or merge one Page's rows.
 
-import singer
-from singer import metadata
+How each group is read:
+- page: the Page's fields, each run.
+- post_history and its parts (attachments, tagged profiles, video properties): the Page's posts
+  created since the post_history bookmark less post_lookback_days (first sync: start_date).
+- page_video_history, page_video_thumbnail, reel_history: every video and reel of the Page.
+- daily_page_* / unique_daily_page_*: a row a day (date = Meta's end_time), from each Page's
+  bookmark less lookback_days (first sync: start_date), Meta keeping two years.
+- *_post_* / *_reel_* insights: for posts and reels created within post_lookback_days. Lifetime
+  tables get a row per post per run day (date = the run's day, midnight UTC), as Fivetran keeps
+  them; daily tables a row per post per day since the post was created.
 
-import urllib.parse
-import requests
+Comments are never read (no post_comment_history, no pages_read_user_content).
+"""
+
+from __future__ import annotations
+
 import logging
+import typing as t
+from collections.abc import Iterable
 
-logger = logging.getLogger("tap-facebook-pages")
-logger_handler = logging.StreamHandler(stream=sys.stderr)
-logger.addHandler(logger_handler)
-logger.setLevel("INFO")
-logger_handler.setFormatter(logging.Formatter('%(levelname)s %(message)s'))
+from singer_sdk import Stream
+from singer_sdk import typing as th
 
-NEXT_FACEBOOK_PAGE = "NEXT_FACEBOOK_PAGE"
-MAX_RETRY = 5
-SCHEMAS_DIR = Path(__file__).parent / Path("./schemas")
+from tap_facebook_pages.schemas import INSIGHT_TABLES, TABLES, columns
+from tap_facebook_pages.source import as_json, iso
 
-BASE_URL = "https://graph.facebook.com/v21.0/{page_id}"
+if t.TYPE_CHECKING:
+    from tap_facebook_pages.source import Source
+    from tap_facebook_pages.tap import TapFacebookPages
 
+log = logging.getLogger("tap-facebook-pages")
 
-def is_status_code_fn(blacklist=None, whitelist=None):
-    def gen_fn(exc):
-        status_code = getattr(exc, 'code', None)
-        if status_code is None:
-            return False
-        status_code = getattr(exc, 'code', None)
-        if status_code is None:
-            return False
-
-        if blacklist is not None and status_code not in blacklist:
-            return True
-
-        if whitelist is not None and status_code in whitelist:
-            return True
-
-        # Retry other errors up to the max
-        return False
-
-    return gen_fn
+_TYPES = {
+    "string": th.StringType,
+    "timestamp": th.DateTimeType,
+    "boolean": th.BooleanType,
+    "integer": th.IntegerType,
+    "number": th.NumberType,
+}
 
 
-def retry_handler(details):
-    """
-        Customize retrying on Exception by updating until with reduced time
-        (until - since) should be 90 days [7689600 -> 89 days + since, because since is included]
-    """
-    # Don't have to wait, just update 'until' param in prepared request
-    details["wait"] = 0
-    args = details["args"]
-    message = "Too many data requested. "
-    for arg in args:
-        # decompose url in parts - get and update until param
-        if hasattr(arg, "url"):
-            url = args[args.index(arg)].url
-            parsed_url = urllib.parse.urlparse(url)
-            params = urllib.parse.parse_qs(parsed_url.query)
-
-            # TODO: hide access token in url when an error message occurs
-            since, until = params.get("since", False), params.get("until", False)
-            if since:
-                if not until:
-                    until = [int(since[0]) + 7689600]
-
-                days = int(((int(until[0]) - int(since[0])) / 86400) / 2) * 86400
-                new_until = int(since[0]) + days
-                logger.info("Updating time period into %s days", days / 86400)  # converted from seconds
-
-                # update timeframe with until
-                url = url.replace(params["until"][0], str(new_until))
-                args[args.index(arg)].url = url
-
-                # Update url for the next call
-                details.update({
-                    'args': args,
-                })
-                message += "Retrying with half period"
-
-    logger.info(message + " -- Retry %s/%s", details['tries'], MAX_RETRY)
+def build_schema(table: str) -> tuple[dict, list[str]]:
+    props, keys = [], []
+    for name, typ, key in columns(table):
+        props.append(th.Property(name, _TYPES[typ], required=key))
+        if key:
+            keys.append(name)
+    return th.PropertiesList(*props).to_dict(), keys
 
 
-def error_handler(fnc):
-    @backoff.on_exception(
-        backoff.expo,
-        requests.exceptions.RequestException,
-        max_tries=MAX_RETRY,
-        giveup=lambda e: e.response is not None and 400 <= e.response.status_code < 500,
-        factor=2,
-    )
-    @backoff.on_exception(
-        backoff.expo,
-        TooManyDataRequestedError,
-        on_backoff=retry_handler,
-        max_tries=MAX_RETRY,
-        giveup=is_status_code_fn(blacklist=[500]),
-        jitter=None,
-        max_value=60
-    )
-    @functools.wraps(fnc)
-    def wrapper(*args, **kwargs):
-        return fnc(*args, **kwargs)
+class FacebookPagesStream(Stream):
+    """A Fivetran table, read Page by Page. rows() yields dicts; other columns are dropped, missing ones null."""
 
-    return wrapper
+    replication_key = None
+    state_partitioning_keys: t.ClassVar[list[str]] = ["page_id"]
+    is_sorted = False
 
-
-class TooManyDataRequestedError(Exception):
-    def __init__(self, msg=None, code=None):
-        Exception.__init__(self, msg)
-        self.code = code
-
-
-class FacebookPagesStream(RESTStream):
-    access_tokens = {}
-    metrics = []
-    partitions = []
-    page_id: str
-
-    def request_records(self, partition: Optional[dict]) -> Iterable[dict]:
-        """Request records from REST endpoint(s), returning response records.
-
-        If pagination is detected, pages will be recursed automatically.
-        """
-        self.logger.info("Reading data for {}".format(partition and partition.get("page_id", False)))
-
-        next_page_token: Any = None
-        finished = False
-        while not finished:
-            prepared_request = self.prepare_request(
-                partition, next_page_token=next_page_token
-            )
-            try:
-                next_page_token = None
-                resp = self._request_with_backoff(prepared_request)
-                for row in self.parse_response(resp):
-                    yield row
-                previous_token = copy.deepcopy(next_page_token)
-                next_page_token = self.get_next_page_token(
-                    response=resp, previous_token=previous_token
-                )
-                if next_page_token and next_page_token == previous_token:
-                    raise RuntimeError(
-                        f"Loop detected in pagination. "
-                        f"Pagination token {next_page_token} is identical to prior token."
-                    )
-                # Cycle until get_next_page_token() no longer returns a value
-                finished = not next_page_token
-
-                if next_page_token == 'True':
-                    next_page_token = False
-
-            except Exception as e:
-                self.logger.warning(e)
-                finished = not next_page_token
-
-    def prepare_request(self, partition: Optional[dict],
-                        next_page_token: Optional[Any] = None) -> requests.PreparedRequest:
-        req = super().prepare_request(partition, next_page_token)
-        # self.logger.info(re.sub("access_token=[a-zA-Z0-9]+&", "access_token=*****&", urllib.parse.unquote(req.url)))
-        return req
+    def __init__(self, tap: TapFacebookPages) -> None:
+        schema, keys = build_schema(self.name)
+        super().__init__(tap=tap, schema=schema, name=self.name)
+        self.primary_keys = keys
+        self._types = {name: typ for name, typ, _ in columns(self.name)}
 
     @property
-    def url_base(self) -> str:
-        return BASE_URL
-
-    def get_url_params(self, partition: Optional[dict], next_page_token: Optional[Any] = None) -> Dict[str, Any]:
-        self.page_id = partition["page_id"]
-        if next_page_token:
-            return urllib.parse.parse_qs(urllib.parse.urlparse(next_page_token).query)
-
-        params = {}
-        starting_datetime = self.get_starting_timestamp(partition)
-        if starting_datetime:
-            start_date_timestamp = int(starting_datetime.timestamp())
-            params.update({"since": start_date_timestamp})
-
-        if partition["page_id"] in self.access_tokens:
-            params.update({"access_token": self.access_tokens[partition["page_id"]]})
-        else:
-            self.logger.info("Not enough rights for page: " + partition["page_id"])
-
-        params.update({"limit": 100})
-        return params
-
-    def get_next_page_token(self, response: requests.Response, previous_token: Optional[Any] = None) -> Any:
-
-        def check_until(params, next_page=False, stream_state=None):
-            if 'until' in params:
-                time = int(t.time()) + 86400  # add one day to the last until time
-                day = int(datetime.timedelta(2).total_seconds())
-                since = int(params['since'][0])
-                if next_page:
-                    until = int(params['until'][0])
-                    if since >= time - day or (time <= until <= time + day):
-                        return None
-                    return next_page
-                else:
-                    if stream_state and 'progress_markers' in stream_state[0] and stream_state[0]['progress_markers']:
-                        state_date = stream_state[0]['progress_markers']['replication_key_value']
-                        state_date = int(cast(datetime.datetime, pendulum.parse(state_date)).timestamp())
-                        # return 'True' to identify there is no next token, but the interation should continue
-                        if since != state_date:
-                            return self.paginate(params)
-                    else:
-                        return self.paginate(params)
-            return None
-
-        resp_json = response.json()
-        if not resp_json['data']:
-            params = urllib.parse.parse_qs(urllib.parse.urlparse(response.url).query)
-            return self.paginate(params)
-        # Update: if not page token -> update since & until
-        params = urllib.parse.parse_qs(urllib.parse.urlparse(response.request.url).query)
-        if "paging" in resp_json and "next" in resp_json["paging"]:
-            params = urllib.parse.parse_qs(urllib.parse.urlparse(resp_json["paging"]["next"]).query)
-            return check_until(params=params, next_page=resp_json["paging"]["next"])
-        else:
-            return check_until(params=params, stream_state=[x for x in self.stream_state['partitions'] if
-                                              x['context']['page_id'] == self.page_id])
-
-        return None
-
-    def paginate(self, params):
-        time = int(t.time()) + 86400  # add one day to the last until time
-        day = int(datetime.timedelta(1).total_seconds())
-        params['since'] = params['until']
-        until = int(params['since'][0]) + 7689600  # 8035200
-        since = int(params['since'][0])
-        if until >= int(t.time()):
-            until = int(t.time())
-            if until-since <= day:
-                return None
-        params.update({"until": [str(until)]})
-        if "after" in params:
-            del params['after']
-        return params
-
-    def post_process(self, row: dict, partition: dict) -> dict:
-        if "page_id" in partition:
-            row["page_id"] = partition["page_id"]
-        return row
+    def src(self) -> Source:
+        return self._tap.source
 
     @property
-    def _singer_metadata(self) -> dict:
-        """Return metadata object (dict) as specified in the Singer spec.
+    def partitions(self) -> list[dict] | None:
+        return [{"page_id": p} for p in self.src.page_ids]
 
-        Metadata from an input catalog will override standard metadata.
-        """
-        if self._tap_input_catalog:
-            catalog = singer.Catalog.from_dict(self._tap_input_catalog)
-            catalog_entry = catalog.get_stream(self.tap_stream_id)
-            if catalog_entry:
-                return cast(dict, catalog_entry.metadata)
+    def rows(self, page_id: str) -> Iterable[dict]:
+        return []
 
-        # Fix replication method to pass state
-        md = cast(
-            dict,
-            metadata.get_standard_metadata(
-                schema=self.schema,
-                replication_method=self.replication_method,
-                key_properties=self.primary_keys or None,
-                valid_replication_keys=(
-                    [self.replication_key] if self.replication_key else None
-                ),
-                schema_name=None,
-            ),
-        )
-        return md
-
-    def get_stream_or_partition_state(self, partition: Optional[dict]) -> dict:
-        """Return partition state if applicable; else return stream state."""
-        state = self.stream_state
-        if partition:
-            state = self.get_context_state(partition)
-
-        if "progress_markers" in state and isinstance(state.get("progress_markers", False), list):
-            state["progress_markers"] = {}
-        return state
-
-    @error_handler
-    def _request_with_backoff(self, prepared_request) -> requests.Response:
-        response = self.requests_session.send(prepared_request)
-        if response.status_code in [401, 403]:
-            # self.logger.info("Skipping request to {}".format(prepared_request.url))
-            self.logger.info(
-                f"Reason: {response.status_code} - {str(response.content)}"
-            )
-            raise RuntimeError(
-                "Requested resource was unauthorized, forbidden, or not found."
-            )
-        elif response.status_code >= 400:
-            # retry by changing 'until' param
-            error = json.loads(response.content.decode("utf-8")).get("error", {})
-            if error.get("code", False) == 1 and error.get("error_subcode", ) == 99:
-                message = error.get("message", False) or "Too many data requested"
-                raise TooManyDataRequestedError(message, code=500)
-
-            raise RuntimeError(
-                f"Error making request to API: {prepared_request.url} "
-                f"[{response.status_code} - {str(response.content)}]".replace(
-                    "\\n", "\n"
-                )
-            )
-        logging.debug("Response received successfully.")
-        return response
+    def get_records(self, context: dict | None) -> Iterable[dict]:
+        assert context is not None
+        page_id = context["page_id"]
+        for row in self.rows(page_id):
+            out = {}
+            for name, typ in self._types.items():
+                value = row.get(name)
+                if typ == "timestamp":
+                    value = iso(value)
+                elif typ == "string" and value is not None and not isinstance(value, str):
+                    value = as_json(value) if isinstance(value, (dict, list)) else str(value)
+                out[name] = value
+            out["page_id"] = page_id
+            yield out
 
 
-class Page(FacebookPagesStream):
+def stream(name: str, base: type = FacebookPagesStream, **attrs: t.Any) -> type:
+    return type("".join(p.title() for p in name.split("_")) + "Stream", (base,), {"name": name, **attrs})
+
+
+# --- the Page, its posts, videos and reels ---------------------------------------------------
+
+
+class PageStream(FacebookPagesStream):
     name = "page"
-    tap_stream_id = "page"
-    path = ""
-    primary_keys = ["id"]
-    replication_key = None
-    forced_replication_method = "FULL_TABLE"
-    schema_filepath = SCHEMAS_DIR / "page.json"
 
-    def get_url_params(self, partition: Optional[dict], next_page_token: Optional[Any] = None) -> Dict[str, Any]:
-        params = super().get_url_params(partition, next_page_token)
-        fields = ','.join(self.config['columns']) if 'columns' in self.config else ','.join(
-            self.schema["properties"].keys())
-        params.update({"fields": fields})
-        return params
-
-    def post_process(self, row: dict, stream_or_partition_state: dict) -> dict:
-        return row
+    def rows(self, page_id: str) -> Iterable[dict]:
+        yield self.src.page(page_id)
 
 
-class Posts(FacebookPagesStream):
-    name = "posts"
-    tap_stream_id = "posts"
-    path = "/posts"
-    primary_keys = ["id"]
+class PostHistoryStream(FacebookPagesStream):
+    name = "post_history"
     replication_key = "created_time"
-    replication_method = "INCREMENTAL"
-    schema_filepath = SCHEMAS_DIR / "posts.json"
 
-    def get_url_params(self, partition: Optional[dict], next_page_token: Optional[Any] = None) -> Dict[str, Any]:
-        if next_page_token is None or isinstance(next_page_token, str):
-            params = super().get_url_params(partition, next_page_token)
-        else:
-            params = next_page_token
-        time = int(t.time()) + 86400  # add one day to the last until time
-        day = int(datetime.timedelta(1).total_seconds())
-        if not next_page_token:
-            # check difference between start date and state date. Update since if necessary
-            state = self.get_stream_or_partition_state({'page_id': self.page_id})
-            if 'progress_markers' in state and state['progress_markers']:
-                state_date = state['progress_markers']['replication_key_value']
-                since = int(cast(datetime.datetime, pendulum.parse(state_date)).timestamp())
-                if since > params['since']:
-                    params['since'] = since
-
-            until = params['since'] + 7689600  # 8035200
-            params.update({"until": until if until <= time else time - day})
-        else:
-            until = params['until'][0]
-            since = params['since'][0]
-            difference = (int(until) - int(since))
-            if difference > 8035200:
-                params['until'][0] = int(until) - (difference - 8035200)
-            if int(until) > time:
-                params['until'][0] = str(time - day)
-
-        fields = ','.join(self.config['columns']) if 'columns' in self.config else ','.join(
-            self.schema["properties"].keys())
-        params.update({"fields": fields})
-        return params
-
-    def parse_response(self, response: requests.Response) -> Iterable[dict]:
-        resp_json = response.json()
-        for row in resp_json["data"]:
-            row["page_id"] = self.page_id
-            yield row
-
-
-class PostTaggedProfile(FacebookPagesStream):
-    name = "post_tagged_profile"
-    tap_stream_id = "post_tagged_profile"
-    path = "/posts"
-    primary_keys = ["id"]
-    replication_key = "post_created_time"
-    replication_method = "INCREMENTAL"
-    schema_filepath = SCHEMAS_DIR / "post_tagged_profile.json"
-
-    def get_url_params(self, partition: Optional[dict], next_page_token: Optional[Any] = None) -> Dict[str, Any]:
-        if next_page_token is None or isinstance(next_page_token, str):
-            params = super().get_url_params(partition, next_page_token)
-        else:
-            params = next_page_token
-        time = int(t.time()) + 86400  # add one day to the last until time
-        day = int(datetime.timedelta(1).total_seconds())
-        if not next_page_token:
-            # check difference between start date and state date. Update since if necessary
-            state = self.get_stream_or_partition_state({'page_id': self.page_id})
-            if 'progress_markers' in state and state['progress_markers']:
-                state_date = state['progress_markers']['replication_key_value']
-                since = int(cast(datetime.datetime, pendulum.parse(state_date)).timestamp())
-                if since > params['since']:
-                    params['since'] = since
-
-            until = params['since'] + 7689600  # 8035200
-            params.update({"until": until if until <= time else time - day})
-        else:
-            until = params['until'][0]
-            since = params['since'][0]
-            difference = (int(until) - int(since))
-            if difference > 8035200:
-                params['until'][0] = int(until) - (difference - 8035200)
-            if int(until) > time:
-                params['until'][0] = str(time - day)
-
-        params.update({"fields": "id,created_time,to"})
-        return params
-
-    def parse_response(self, response: requests.Response) -> Iterable[dict]:
-        resp_json = response.json()
-        for row in resp_json["data"]:
-            parent_info = {
-                "page_id": self.page_id,
-                "post_id": row["id"],
-                "post_created_time": row["created_time"]
+    def rows(self, page_id: str) -> Iterable[dict]:
+        for post in self.src.posts(page_id):
+            privacy = post.get("privacy") or {}
+            yield {
+                **post,
+                "privacy_allow": privacy.get("allow"),
+                "privacy_deny": privacy.get("deny"),
+                "privacy_description": privacy.get("description"),
+                "privacy_friends": privacy.get("friends"),
+                "privacy_value": privacy.get("value"),
+                "share_count": (post.get("shares") or {}).get("count"),
             }
-            if "to" in row:
-                for attachment in row["to"]["data"]:
-                    attachment.update(parent_info)
-                    yield attachment
 
 
-class PostAttachments(FacebookPagesStream):
-    name = "post_attachments"
-    tap_stream_id = "post_attachments"
-    path = "/posts"
-    primary_keys = ["id"]
-    replication_key = "post_created_time"
-    replication_method = "INCREMENTAL"
-    schema_filepath = SCHEMAS_DIR / "post_attachments.json"
+class PostAttachmentHistoryStream(FacebookPagesStream):
+    name = "post_attachment_history"
 
-    def get_url_params(self, partition: Optional[dict], next_page_token: Optional[Any] = None) -> Dict[str, Any]:
-        if next_page_token is None or isinstance(next_page_token, str):
-            params = super().get_url_params(partition, next_page_token)
-        else:
-            params = next_page_token
-        time = int(t.time()) + 86400  # add one day to the last until time
-        day = int(datetime.timedelta(1).total_seconds())
-        if not next_page_token:
-            # check difference between start date and state date. Update since if necessary
-            state = self.get_stream_or_partition_state({'page_id': self.page_id})
-            if 'progress_markers' in state and state['progress_markers']:
-                state_date = state['progress_markers']['replication_key_value']
-                since = int(cast(datetime.datetime, pendulum.parse(state_date)).timestamp())
-                if since > params['since']:
-                    params['since'] = since
-
-            until = params['since'] + 7689600  # 8035200
-            params.update({"until": until if until <= time else time - day})
-        else:
-            until = params['until'][0]
-            since = params['since'][0]
-            difference = (int(until) - int(since))
-            if difference > 8035200:
-                params['until'][0] = int(until) - (difference - 8035200)
-            if int(until) > time:
-                params['until'][0] = str(time - day)
-
-        params.update({"fields": "id,created_time,attachments"})
-
-        return params
-
-    def parse_response(self, response: requests.Response) -> Iterable[dict]:
-        resp_json = response.json()
-        for row in resp_json["data"]:
-            parent_info = {
-                "page_id": self.page_id,
-                "post_id": row["id"],
-                "post_created_time": row["created_time"]
-            }
-            if "attachments" in row:
-                for attachment in row["attachments"]["data"]:
-                    if "subattachments" in attachment:
-                        for sub_attachment in attachment["subattachments"]["data"]:
-                            sub_attachment.update(parent_info)
-                            yield sub_attachment
-                        attachment.pop("subattachments")
-                    attachment.update(parent_info)
-                    yield attachment
+    def rows(self, page_id: str) -> Iterable[dict]:
+        for post in self.src.posts(page_id):
+            index = 0
+            for att in (post.get("attachments") or {}).get("data") or []:
+                for item in [att, *((att.get("subattachments") or {}).get("data") or [])]:
+                    media = item.get("media") or {}
+                    image = media.get("image") or {}
+                    target = item.get("target") or {}
+                    yield {
+                        "post_id": post["id"],
+                        "updated_time": post.get("updated_time"),
+                        "index": index,
+                        "type": item.get("type"),
+                        "media_type": item.get("media_type"),
+                        "url": item.get("url"),
+                        "target_id": target.get("id"),
+                        "target_url": target.get("url"),
+                        "media_image_src": image.get("src"),
+                        "media_image_height": image.get("height"),
+                        "media_image_width": image.get("width"),
+                        "media_source": media.get("source"),
+                        "unshimmed_url": item.get("unshimmed_url"),
+                    }
+                    index += 1
 
 
-class PageInsights(FacebookPagesStream):
-    name = None
-    tap_stream_id = None
-    path = "/insights"
-    primary_keys = ["id"]
-    replication_key = None
-    forced_replication_method = "FULL_TABLE"
-    schema_filepath = SCHEMAS_DIR / "page_insights.json"
+class PostTaggedProfileHistoryStream(FacebookPagesStream):
+    name = "post_tagged_profile_history"
 
-    def get_url_params(self, partition: Optional[dict], next_page_token: Optional[Any] = None) -> Dict[str, Any]:
-        if next_page_token is None or isinstance(next_page_token, str):
-            params = super().get_url_params(partition, next_page_token)
-        else:
-            params = next_page_token
-        time = int(t.time()) + 86400  # add one day to the last until time
-        day = int(datetime.timedelta(1).total_seconds())
-        if not next_page_token:
-            # check difference between start date and state date. Update since if necessary
-            state = self.get_stream_or_partition_state({'page_id': self.page_id})
-            if 'progress_markers' in state and state['progress_markers']:
-                state_date = state['progress_markers']['replication_key_value']
-                since = int(cast(datetime.datetime, pendulum.parse(state_date)).timestamp())
-                if since > params['since']:
-                    params['since'] = since
-
-            until = params['since'] + 7689600  # 8035200
-            params.update({"until": until if until <= time else time - day})
-        else:
-            until = params['until'][0]
-            since = params['since'][0]
-            difference = (int(until) - int(since))
-            if difference > 8035200:
-                params['until'][0] = int(until) - (difference - 8035200)
-            if int(until) > time:
-                params['until'][0] = str(time - day)
-
-        params.update({"metric": ",".join(self.metrics)})
-        return params
-
-    def parse_response(self, response: requests.Response) -> Iterable[dict]:
-        resp_json = response.json()
-        for row in resp_json["data"]:
-            base_item = {
-                "name": row["name"],
-                "period": row["period"],
-                "title": row["title"],
-                "id": row["id"],
-            }
-            if "values" in row:
-                for values in row["values"]:
-                    if isinstance(values["value"], dict):
-                        for key, value in values["value"].items():
-                            item = {
-                                "context": key,
-                                "value": value,
-                                "end_time": values["end_time"]
-                            }
-                            item.update(base_item)
-                            yield item
-                    else:
-                        values.update(base_item)
-                        yield values
-
-
-class PostInsights(FacebookPagesStream):
-    name = ""
-    tap_stream_id = ""
-    # use published_posts instead of feed, as the last one is problematic endpoint
-    # path = "/feed"
-    path = "/published_posts"
-    primary_keys = ["id"]
-    replication_key = "post_created_time"
-    replication_method = "INCREMENTAL"
-    schema_filepath = SCHEMAS_DIR / "post_insights.json"
-
-    def get_url_params(self, partition: Optional[dict], next_page_token: Optional[Any] = None) -> Dict[str, Any]:
-        if next_page_token is None or isinstance(next_page_token, str):
-            params = super().get_url_params(partition, next_page_token)
-        else:
-            params = next_page_token
-        time = int(t.time()) + 86400  # add one day to the last until time
-        day = int(datetime.timedelta(1).total_seconds())
-        if not next_page_token:
-            # check difference between start date and state date. Update since if necessary
-            state = self.get_stream_or_partition_state({'page_id': self.page_id})
-            if 'progress_markers' in state and state['progress_markers']:
-                state_date = state['progress_markers']['replication_key_value']
-                since = int(cast(datetime.datetime, pendulum.parse(state_date)).timestamp())
-                if since > params['since']:
-                    params['since'] = since
-
-            until = params['since'] + 7689600  # 8035200
-            params.update({"until": until if until <= time else time - day})
-        else:
-            until = params['until'][0]
-            since = params['since'][0]
-            difference = (int(until) - int(since))
-            if difference > 8035200:
-                params['until'][0] = int(until) - (difference - 8035200)
-            if int(until) > time:
-                params['until'][0] = str(time - day)
-
-        params.update({"fields": "id,created_time,insights.metric(" + ",".join(self.metrics) + ")"})
-        return params
-
-    def parse_response(self, response: requests.Response) -> Iterable[dict]:
-        resp_json = response.json()
-        for row in resp_json["data"]:
-            for insights in row["insights"]["data"]:
-                base_item = {
-                    "post_id": row["id"],
-                    "page_id": self.page_id,
-                    "post_created_time": row["created_time"],
-                    "name": insights["name"],
-                    "period": insights["period"],
-                    "title": insights["title"],
-                    "description": insights["description"],
-                    "id": insights["id"],
+    def rows(self, page_id: str) -> Iterable[dict]:
+        for post in self.src.posts(page_id):
+            for index, tag in enumerate(post.get("message_tags") or []):
+                yield {
+                    "post_id": post["id"],
+                    "updated_time": post.get("updated_time"),
+                    "index": index,
+                    "length": tag.get("length"),
+                    "id": tag.get("id"),
+                    "name": tag.get("name"),
+                    "offset": tag.get("offset"),
+                    "type": tag.get("type"),
                 }
-                if "values" in insights:
-                    for values in insights["values"]:
-                        if isinstance(values["value"], dict):
-                            for key, value in values["value"].items():
-                                item = {
-                                    "context": key,
-                                    "value": value,
-                                }
-                                item.update(base_item)
-                                yield item
-                        else:
-                            values.update(base_item)
-                            yield values
+
+
+class PostVideoPropertyHistoryStream(FacebookPagesStream):
+    name = "post_video_property_history"
+
+    def rows(self, page_id: str) -> Iterable[dict]:
+        for post in self.src.posts(page_id):
+            for index, prop in enumerate(post.get("properties") or []):
+                yield {
+                    "post_id": post["id"],
+                    "updated_time": post.get("updated_time"),
+                    "index": index,
+                    "name": prop.get("name"),
+                    "text": prop.get("text"),
+                    "href": prop.get("href"),
+                }
+
+
+class PageVideoHistoryStream(FacebookPagesStream):
+    name = "page_video_history"
+
+    def rows(self, page_id: str) -> Iterable[dict]:
+        for video in self.src.videos(page_id):
+            yield {**video, "from_object": video.get("from")}
+
+
+class PageVideoThumbnailStream(FacebookPagesStream):
+    name = "page_video_thumbnail"
+
+    def rows(self, page_id: str) -> Iterable[dict]:
+        for video in self.src.videos(page_id):
+            for thumb in (video.get("thumbnails") or {}).get("data") or []:
+                yield {**thumb, "video_id": video["id"]}
+
+
+class ReelHistoryStream(FacebookPagesStream):
+    name = "reel_history"
+
+    def rows(self, page_id: str) -> Iterable[dict]:
+        for reel in self.src.reels(page_id):
+            status = reel.get("status") or {}
+            yield {
+                **reel,
+                "from_object": reel.get("from"),
+                "status_processing_progress": status.get("processing_progress"),
+                "status_value": status.get("video_status"),
+            }
+
+
+# --- insights ----------------------------------------------------------------------------------
+
+
+class PageDailyInsightsStream(FacebookPagesStream):
+    """Daily Page insights. Each Page keeps its own bookmark and re-reads lookback_days before it."""
+
+    replication_key = "date"
+
+    def rows(self, page_id: str) -> Iterable[dict]:
+        bookmark = self.get_context_state({"page_id": page_id}).get("replication_key_value")
+        first, last = self.src.daily_range(bookmark)
+        if first > last:
+            return []
+        return self.src.page_daily(self.name, page_id, first, last)
+
+
+class ObjectInsightsStream(FacebookPagesStream):
+    """Insights of each post (or reel) created within post_lookback_days."""
+
+    def rows(self, page_id: str) -> Iterable[dict]:
+        level = INSIGHT_TABLES[self.name][0]
+        objects = self.src.insight_reels(page_id) if level == "reel" else self.src.insight_posts(page_id)
+        for obj in objects:
+            yield from self.src.object_insights(self.name, page_id, obj)
+
+
+def _insight_stream(table: str) -> type:
+    base = PageDailyInsightsStream if INSIGHT_TABLES[table][0] == "page" else ObjectInsightsStream
+    return stream(table, base)
+
+
+_CONTENT = [
+    PageStream,
+    PostHistoryStream,
+    PostAttachmentHistoryStream,
+    PostTaggedProfileHistoryStream,
+    PostVideoPropertyHistoryStream,
+    PageVideoHistoryStream,
+    PageVideoThumbnailStream,
+    ReelHistoryStream,
+]
+STREAMS: list[type] = [*_CONTENT, *(_insight_stream(t) for t in INSIGHT_TABLES)]
+assert [s.name for s in STREAMS] == TABLES, "every table has a stream"

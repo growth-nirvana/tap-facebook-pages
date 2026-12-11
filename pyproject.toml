@@ -1,27 +1,27 @@
-[tool.poetry]
+[project]
 name = "tap-facebook-pages"
-version = "0.0.1"
-description = "`tap-facebook-pages` is Singer-compliant facebook-pages tap built with Singer SDK."
-authors = ["Egi Gjevori <egi.gjevori@y42.com>"]
-license = "Apache v2"
+version = "0.2.0"
+description = "Singer tap for Facebook Pages (Pages, posts, videos, reels and their insights) with Fivetran's table names, built with the Meltano Singer SDK."
+readme = "README.md"
+authors = [{ name = "Jesse Ocon", email = "jesse.ocon@growthnirvana.com" }]
+keywords = ["ELT", "Facebook", "FacebookPages"]
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = [
+    "singer-sdk~=0.47.4",
+    "requests~=2.32.3",
+]
 
-[tool.poetry.dependencies]
+[project.scripts]
+tap-facebook-pages = "tap_facebook_pages.tap:TapFacebookPages.cli"
 
-python = ">=3.6.1,<3.10"
+[dependency-groups]
+dev = ["pytest>=8"]
 
-requests = "^2.25.1"
-# Note: Until we clear the first non-prerelease, `singer-sdk` need to be pinned to a specific version.
-#       For a list of released versions: https://pypi.org/project/singer-sdk/#history
-#       To safely update the version number: `poetry add singer-sdk==0.0.2-dev.1068770959`
-singer-sdk = "0.3.10"
-
-[tool.poetry.dev-dependencies]
-pytest = "^6.1.2"
+[tool.pytest.ini_options]
+addopts = ["-ra"]
+testpaths = ["tests"]
 
 [build-system]
-requires = ["poetry-core>=1.0.0"]
-build-backend = "poetry.core.masonry.api"
-
-[tool.poetry.scripts]
-# CLI declaration
-tap-facebook-pages = 'tap_facebook_pages.tap:cli'
+requires = ["hatchling>=1,<2"]
+build-backend = "hatchling.build"
