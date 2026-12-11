@@ -212,7 +212,8 @@ def test_full_sync(fake: FakeGraph, capsys: pytest.CaptureFixture[str], caplog: 
     assert reel["status_value"] == "ready" and reel["status_processing_progress"] == 100
 
     daily = [r for r in rows["daily_page_metrics_total"] if r["page_id"] == "111"]
-    assert [r["date"] for r in daily] == ["2026-12-02T08:00:00+00:00", "2026-12-03T08:00:00+00:00"]
+    # date = the day each value covers (Meta's end_time less a day).
+    assert [r["date"] for r in daily] == ["2026-12-01T00:00:00+00:00", "2026-12-02T00:00:00+00:00"]
     assert daily[0]["page_media_view"] == 1 and daily[1]["page_video_complete_views_30_s"] == 2
     # Meta called page_views_total invalid: left empty, the rest loaded, and it's asked for no more.
     assert daily[0]["page_views_total"] is None
@@ -221,7 +222,7 @@ def test_full_sync(fake: FakeGraph, capsys: pytest.CaptureFixture[str], caplog: 
 
     paid = {(r["is_from_ads"]): r["page_media_view"] for r in rows["daily_page_metrics_by_paid_organic"] if r["page_id"] == "111"}
     assert paid == {True: 3, False: 4}
-    pnp = {r["paid_non_paid"]: r["page_video_views_by_paid_non_paid"] for r in rows["daily_page_metrics_by_paid_non_paid"] if r["page_id"] == "111" and r["date"].startswith("2026-12-02")}
+    pnp = {r["paid_non_paid"]: r["page_video_views_by_paid_non_paid"] for r in rows["daily_page_metrics_by_paid_non_paid"] if r["page_id"] == "111" and r["date"].startswith("2026-12-01")}
     assert pnp == {"paid": 1, "unpaid": 2, "total": 3}
     assert {r["country"] for r in rows["daily_page_metrics_by_country"]} == {"US", "MC"}
 
@@ -236,7 +237,7 @@ def test_full_sync(fake: FakeGraph, capsys: pytest.CaptureFixture[str], caplog: 
     followers = {r["is_from_followers"]: r["post_media_view"] for r in rows["lifetime_post_metrics_by_followers"] if r["post_id"] == "111_1"}
     assert followers == {True: 2, False: 5}
     # Daily post insights: from the post's creation day.
-    assert {r["date"] for r in rows["daily_post_metrics_total"] if r["post_id"] == "111_1"} == {"2026-12-02T08:00:00+00:00", "2026-12-03T08:00:00+00:00"}
+    assert {r["date"] for r in rows["daily_post_metrics_total"] if r["post_id"] == "111_1"} == {"2026-12-01T00:00:00+00:00", "2026-12-02T00:00:00+00:00"}
     # Reels: insights from /video_insights, after one throttled answer (retried).
     reel_rows = {r["type"]: r for r in rows["lifetime_reel_metrics_by_type"] if r["reel_id"] == "111_9r"}
     assert reel_rows["SHARE"]["post_video_social_actions"] == 1 and reel_rows["REACTION_LIKE"]["post_video_likes_by_reaction_type"] == 3
@@ -249,7 +250,7 @@ def test_full_sync(fake: FakeGraph, capsys: pytest.CaptureFixture[str], caplog: 
 
 
 def test_daily_page_bookmark_and_lookback(fake: FakeGraph, capsys: pytest.CaptureFixture[str]) -> None:
-    state = {"bookmarks": {"daily_page_metrics_total": {"partitions": [{"context": {"page_id": "111"}, "replication_key": "date", "replication_key_value": "2026-12-09T08:00:00+00:00"}]}}}
+    state = {"bookmarks": {"daily_page_metrics_total": {"partitions": [{"context": {"page_id": "111"}, "replication_key": "date", "replication_key_value": "2026-12-09T00:00:00+00:00"}]}}}
     run(capsys, {**CONFIG, "page_ids": "111"}, state)
     windows = {(q.get("since"), q.get("until")) for p, q in fake.calls if p == "111/insights" and not q.get("breakdown")}
     # daily_page_metrics_total: the bookmark day less 3 (lookback) to today; the others from start_date.

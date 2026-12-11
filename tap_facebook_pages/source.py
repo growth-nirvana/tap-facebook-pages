@@ -107,6 +107,14 @@ def iso(value: Any) -> Any:
     return value
 
 
+def covered_day(end_time: Any) -> str | None:
+    """The day a daily value covers, at midnight UTC: Meta stamps it with the next day's start in
+    the Page's time zone (end_time "2026-12-02T08:00:00+0000" is December 1)."""
+    if not end_time:
+        return None
+    return f"{(day(end_time) - timedelta(days=1)).isoformat()}T00:00:00+00:00"
+
+
 def as_json(value: Any) -> str | None:
     if value is None:
         return None
@@ -334,7 +342,7 @@ class Source:
             if e.get("period") and e["period"] != period:
                 continue
             for v in e.get("values") or []:
-                when = self.snapshot if lifetime else iso(v.get("end_time"))
+                when = self.snapshot if lifetime else covered_day(v.get("end_time"))
                 if not when:
                     continue
                 value = v.get("value")

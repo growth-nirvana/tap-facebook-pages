@@ -7,7 +7,7 @@ How each group is read:
 - post_history and its parts (attachments, tagged profiles, video properties): the Page's posts
   created since the post_history bookmark less post_lookback_days (first sync: start_date).
 - page_video_history, page_video_thumbnail, reel_history: every video and reel of the Page.
-- daily_page_* / unique_daily_page_*: a row a day (date = Meta's end_time), from each Page's
+- daily_page_* / unique_daily_page_*: a row a day (date = the day covered, midnight UTC), from each Page's
   bookmark less lookback_days (first sync: start_date), Meta keeping two years.
 - *_post_* / *_reel_* insights: for posts and reels created within post_lookback_days. Lifetime
   tables get a row per post per run day (date = the run's day, midnight UTC), as Fivetran keeps
